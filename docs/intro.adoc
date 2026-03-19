@@ -1,0 +1,465 @@
+= vLLM Developer Introduction
+:toc: left
+:toclevels: 3
+:sectnums:
+:icons: font
+:source-highlighter: rouge
+
+== Overview
+
+vLLM is a high-throughput, memory-efficient inference and serving engine for Large Language Models.
+Its core innovation is *PagedAttention*: a KV-cache management scheme inspired by virtual memory paging that dramatically reduces GPU memory fragmentation and enables efficient continuous batching of requests.
+
+The project is written primarily in Python, with performance-critical paths implemented in C++/CUDA (and HIP for AMD GPUs). It targets production serving workloads but is equally useful for research and offline batch inference.
+
+=== What makes vLLM different
+
+* *Continuous batching* — new requests join in-flight batches without waiting for a full batch to drain.
+* *PagedAttention* — KV cache is allocated in fixed-size blocks, eliminating fragmentation and enabling sharing across requests.
+* *OpenAI-compatible REST API* — drop-in replacement for most OpenAI client code.
+* *100+ model architectures* — Llama, Mistral, Qwen, Phi, Gemma, Falcon, and many more.
+* *Hardware portability* — NVIDIA CUDA, AMD ROCm, Intel XPU, and CPU backends via a pluggable platform layer.
+
+---
+
+== Prerequisite Knowledge
+
+You do not need to be an expert in all of the following areas, but a working familiarity with each will let you contribute productively.
+
+=== Essential
+
+[cols="1,2"]
+|===
+| Topic | Why it matters
+
+| *Python 3.10+*
+| The entire codebase is Python. Async/await, dataclasses, type annotations, and `__init_subclass__` patterns are used extensively.
+
+| *PyTorch*
+| Models are defined as `torch.nn.Module` subclasses. You will read tensors, dtypes, device placement, and `torch.compile` traces regularly.
+
+| *Transformers (Hugging Face)*
+| Model configs and weights come from `transformers`. Understand `AutoConfig`, `AutoTokenizer`, and the `PretrainedModel` interface.
+
+| *CUDA / GPU memory basics*
+| You need a mental model of GPU memory: why it is limited, what a kernel launch is, and what memory bandwidth vs. compute means for LLM serving.
+
+| *Linux shell & Git*
+| The repo uses standard Git flow. Build scripts, test runners, and environment setup all assume a comfortable shell user.
+|===
+
+=== Helpful but not required up front
+
+[cols="1,2"]
+|===
+| Topic | Where it becomes relevant
+
+| *CUDA C++ / Triton*
+| Editing kernels in `csrc/` or `vllm/kernels/`.
+
+| *Distributed training concepts* (tensor/pipeline/expert parallelism)
+| Multi-GPU and multi-node inference paths in `vllm/distributed/`.
+
+| *FastAPI / asyncio*
+| The HTTP serving layer in `vllm/entrypoints/openai/`.
+
+| *Ray*
+| Cluster-scale deployments; optional for single-machine work.
+
+| *PagedAttention paper*
+| https://arxiv.org/abs/2309.06180 — read this before touching cache or scheduler code.
+|===
+
+---
+
+== Setting Up Your Development Environment
+
+Follow the steps below exactly. The project uses `uv` for fast, reproducible Python environments.
+
+=== 1. Install `uv`
+
+[source,bash]
+----
+curl -LsSf https://astral.sh/uv/install.sh | sh
+----
+
+=== 2. Create a virtual environment
+
+[source,bash]
+----
+uv venv --python 3.12
+source .venv/bin/activate
+----
+
+=== 3. Install the package
+
+[source,bash]
+----
+# Python-only changes (uses a precompiled native extension wheel):
+VLLM_USE_PRECOMPILED=1 uv pip install -e .
+
+# If you are also editing C++/CUDA code (requires a full CUDA toolchain):
+uv pip install -e .
+----
+
+=== 4. Install linting tools and pre-commit hooks
+
+[source,bash]
+----
+uv pip install -r requirements/lint.txt
+pre-commit install
+----
+
+=== 5. Install test dependencies
+
+[source,bash]
+----
+uv pip install pytest pytest-asyncio tblib
+
+# Or install the full test suite:
+uv pip install -r requirements/test.txt
+----
+
+=== 6. Verify the installation
+
+[source,bash]
+----
+python -c "import vllm; print(vllm.__version__)"
+----
+
+---
+
+== Running Tests and Linters
+
+=== Running specific tests
+
+[source,bash]
+----
+pytest tests/engine/test_llm_engine.py -v -s
+pytest tests/models/ -v -s -k "llama"
+----
+
+=== Running linters
+
+[source,bash]
+----
+# On staged files only:
+pre-commit run
+
+# On every file in the repo:
+pre-commit run --all-files
+
+# Type checking (slow — same as CI):
+pre-commit run mypy-3.10 --all-files --hook-stage manual
+----
+
+---
+
+== High-Level Architecture
+
+The diagram below shows the main subsystems and data flow for an online serving request.
+
+[plantuml, vllm-architecture, svg]
+....
+@startuml
+skinparam backgroundColor white
+
+package "Entrypoints" {
+  [HTTP API Server\n(FastAPI / OpenAI-compat)] as API
+  [LLM class\n(offline inference)] as LLM
+}
+
+package "Engine" {
+  [AsyncLLMEngine / LLMEngine] as ENGINE
+  [Scheduler] as SCHED
+}
+
+package "Workers" {
+  [Model Runner] as RUNNER
+  [Model Executor] as EXEC
+}
+
+package "Model Executor" {
+  [Model (nn.Module)] as MODEL
+  [Attention Backend] as ATTN
+  [KV Cache Manager] as KVC
+}
+
+[Input Processor\n(tokenizer, multimodal)] as INPUT
+[Sampler] as SAMPLER
+[Output Processor] as OUTPUT
+
+API --> ENGINE
+LLM --> ENGINE
+ENGINE --> INPUT
+ENGINE --> SCHED
+SCHED --> EXEC
+EXEC --> RUNNER
+RUNNER --> MODEL
+MODEL --> ATTN
+ATTN --> KVC
+RUNNER --> SAMPLER
+SAMPLER --> OUTPUT
+OUTPUT --> ENGINE
+@enduml
+....
+
+=== Request lifecycle (simplified)
+
+1. A client posts to `/v1/chat/completions`.
+2. The *API server* validates the request, tokenizes inputs, and enqueues it on the engine.
+3. The *Scheduler* selects which requests to process in the current step, allocating KV-cache *blocks* for each via the *KV Cache Manager*.
+4. A *Worker* executes the model forward pass on a GPU batch.
+5. The *Sampler* selects next tokens (greedy, top-p, beam search, etc.).
+6. Tokens are decoded and streamed back; the scheduler re-evaluates for the next step.
+
+---
+
+== Subsystem Reference
+
+=== Engine (`vllm/engine/`, `vllm/v1/engine/`)
+
+The entry point for all inference.
+
+`LLMEngine`:: Synchronous engine used for offline batch inference via the `LLM` class.
+`AsyncLLMEngine`:: Thin async wrapper used by the HTTP server.
+`vllm/v1/`:: A *newer, redesigned architecture* that runs the API server, engine core, and GPU workers as separate processes communicating over shared memory/IPC. Prefer understanding V1 for new work — it is the direction the project is heading.
+
+=== Scheduler (`vllm/v1/core/sched/`)
+
+Decides which requests run each step and how many tokens they are allotted.
+Key concepts:
+
+* *Continuous batching* — requests can be added or removed between any two steps.
+* *Chunked prefill* — long prompts are processed in chunks to bound latency.
+* *Token budget* — the scheduler enforces per-step compute limits.
+* *Preemption* — requests can be paused and resumed without dropping their KV cache.
+
+=== KV Cache (`vllm/v1/core/kv_cache_manager.py`)
+
+Built on *PagedAttention*. GPU memory is divided into fixed-size blocks (pages). Each request holds a list of block references rather than a contiguous buffer. This enables:
+
+* Zero wasted memory due to fragmentation.
+* Sharing of common prefix blocks between requests (prefix caching).
+* Swapping blocks to CPU or disk for very long contexts.
+
+=== Model Execution (`vllm/model_executor/`)
+
+[cols="1,2"]
+|===
+| Sub-package | Purpose
+
+| `models/`
+| 100+ model implementations (Llama, Qwen, Mistral, Phi, Gemma, …). Each wraps a HuggingFace architecture but replaces `nn.Linear` and attention layers with vLLM's paged variants.
+
+| `layers/`
+| Reusable layers shared across models: attention, linear with quantization, layer norm, rotary embeddings, MoE routing, pooling heads.
+
+| `layers/quantization/`
+| 25+ quantization backends: GPTQ, AWQ, FP8, INT8, GGUF, BitsAndBytes, Marlin, and more.
+
+| `layers/fused_moe/`
+| Mixture-of-Experts kernels and routing logic (used by Mixtral, Qwen-MoE, etc.).
+
+| `model_loader/`
+| Weight loading strategies: HuggingFace, GGUF, Tensorizer, and sharded checkpoints.
+|===
+
+=== Attention Backends (`vllm/attention/`)
+
+vLLM abstracts attention behind a backend interface. The backend is selected automatically based on model, hardware, and configuration:
+
+* *FlashAttention* — default for NVIDIA GPUs; lowest latency for prefill.
+* *FlashInfer* — alternative NVIDIA backend; often better for decode-heavy workloads.
+* *xFormers* — fallback for older CUDA devices.
+* *ROCm / Triton* — AMD GPU paths.
+* *CPU* — reference implementation for CPU inference.
+
+To see which backend is selected, check the log output at startup or inspect `vllm/attention/selector.py`.
+
+=== Distributed Inference (`vllm/distributed/`)
+
+[cols="1,2"]
+|===
+| Component | Purpose
+
+| `parallel_state.py`
+| Global process groups for tensor parallelism (TP), pipeline parallelism (PP), and expert parallelism (EP).
+
+| `device_communicators/`
+| NCCL wrappers, custom all-reduce kernels, and platform-specific communicators.
+
+| `kv_transfer/`
+| KV cache transfer between nodes (disaggregated prefill / decode).
+
+| `elastic_ep/`
+| Dynamic expert placement for MoE models under load.
+|===
+
+To run with tensor parallelism across 4 GPUs:
+
+[source,bash]
+----
+vllm serve meta-llama/Llama-3-8B --tensor-parallel-size 4
+----
+
+=== Serving Layer (`vllm/entrypoints/`)
+
+[cols="1,2"]
+|===
+| Sub-package | Purpose
+
+| `openai/`
+| Full OpenAI-compatible HTTP API (chat, completions, embeddings, vision).
+
+| `pooling/`
+| Embedding, classification, and reranking endpoints.
+
+| `mcp/`
+| Model Context Protocol (tool use) integration.
+
+| `realtime/`
+| WebSocket-based streaming conversations.
+
+| `anthropic/`
+| Anthropic Messages API compatibility.
+
+| `serve/`
+| Production serving utilities: LoRA hot-swap, disaggregated prefill/decode, RLHF endpoints, sleep mode, profiling.
+|===
+
+Start a server:
+
+[source,bash]
+----
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --max-model-len 8192 \
+  --gpu-memory-utilization 0.90
+----
+
+=== Configuration (`vllm/config/`)
+
+All configuration flows through a single `VllmConfig` dataclass that is constructed once and passed throughout the system. Key sub-configs:
+
+[cols="1,2"]
+|===
+| Config | Controls
+
+| `ModelConfig`
+| Model path, dtype, quantization, max sequence length, LoRA.
+
+| `CacheConfig`
+| KV cache block size, GPU/CPU memory fractions, prefix caching.
+
+| `ParallelConfig`
+| Tensor, pipeline, and data parallelism degrees.
+
+| `SchedulerConfig`
+| Max tokens per step, chunked prefill size, preemption policy.
+
+| `CompilationConfig`
+| `torch.compile` settings, CUDA graph capture.
+
+| `AttentionConfig`
+| Backend selection (FlashAttention, FlashInfer, etc.).
+|===
+
+=== Platforms (`vllm/platforms/`)
+
+Hardware is abstracted behind a `Platform` base class. Each platform implements device detection, capability queries, and memory stats. The active platform is selected at import time based on available hardware.
+
+Current platforms: `cuda`, `rocm`, `cpu`, `xpu` (Intel), plus third-party plugins for TPU, Gaudi, and Ascend.
+
+=== Quantization (`vllm/model_executor/layers/quantization/`)
+
+vLLM loads quantized models transparently. The quantization scheme is read from the model config and the appropriate kernel backend is chosen automatically. To serve a GPTQ model:
+
+[source,bash]
+----
+vllm serve TheBloke/Llama-2-7B-GPTQ
+----
+
+No extra flags needed — vLLM detects the format from `quantize_config.json`.
+
+=== LoRA (`vllm/lora/`)
+
+Multiple LoRA adapters can be served simultaneously from one base model. Adapters are swapped per-request using an adapter ID in the API call.
+
+[source,bash]
+----
+vllm serve base-model --enable-lora \
+  --lora-modules adapter1=/path/to/adapter1 adapter2=/path/to/adapter2
+----
+
+=== Compilation & CUDA Graphs (`vllm/compilation/`)
+
+vLLM optionally compiles the model forward pass with `torch.compile` and captures CUDA graphs for the decode step. This reduces Python overhead significantly at steady-state decode throughput. Compilation is controlled by `CompilationConfig` and enabled by default in V1.
+
+---
+
+== Key Files to Read First
+
+If you are new to the codebase, read these files in order:
+
+. `vllm/config/vllm.py` — understand the configuration object; everything flows from here.
+. `vllm/v1/engine/core.py` — the new engine core: how requests are scheduled and dispatched.
+. `vllm/v1/core/sched/scheduler.py` — scheduling policy and block allocation.
+. `vllm/model_executor/models/llama.py` — a canonical model implementation.
+. `vllm/attention/backends/flash_attn.py` — how PagedAttention integrates with FlashAttention.
+. `vllm/entrypoints/openai/api_server.py` — the HTTP entry point.
+
+---
+
+== Common Development Scenarios
+
+=== Adding a new model
+
+. Add a file under `vllm/model_executor/models/my_model.py` following an existing model as a template (e.g., `llama.py`).
+. Register it in `vllm/model_executor/models/__init__.py`.
+. Add a test under `tests/models/`.
+. Run `pytest tests/models/test_my_model.py -v -s`.
+
+=== Adding a quantization method
+
+. Create `vllm/model_executor/layers/quantization/my_quant.py`.
+. Register it in `vllm/model_executor/layers/quantization/__init__.py`.
+. Implement the `QuantizationConfig` and `QuantizeMethodBase` interfaces.
+
+=== Modifying the scheduler
+
+The V1 scheduler lives in `vllm/v1/core/sched/`. The key method is `schedule()` which returns a `SchedulerOutput` consumed by the worker. Add tests under `tests/v1/`.
+
+=== Debugging a serving issue
+
+[source,bash]
+----
+# Enable verbose engine logging:
+VLLM_LOGGING_LEVEL=DEBUG vllm serve model-name
+
+# Profile a running server:
+curl http://localhost:8000/start_profile
+# ... send some requests ...
+curl http://localhost:8000/stop_profile
+# Profile trace is saved to /tmp/
+----
+
+---
+
+== Contribution Guidelines (Summary)
+
+These rules come from `AGENTS.md` and are strictly enforced:
+
+* Before opening a PR, search for duplicate issues and PRs with `gh pr list`.
+* Do not open one-off PRs for single typos or trivial style changes.
+* Every AI-assisted PR must be reviewed line-by-line by the human submitter.
+* PR descriptions must state: why it is not a duplicate, what tests were run, and that AI assistance was used.
+* Commit messages should include `Co-authored-by:` trailers for AI tools used.
+
+---
+
+== Further Reading
+
+* https://arxiv.org/abs/2309.06180[PagedAttention paper] — foundational reading before touching cache or scheduler code.
+* `docs/` directory — 196 markdown files covering architecture, deployment, and features.
+* `docs/design/` — design documents for V1 architecture, attention backends, and the plugin system.
+* `docs/features/` — per-feature guides (quantization, LoRA, speculative decoding, prefix caching, structured outputs).
